@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "liquidglass.dock",
+  "name": "Liquid Glass Dock",
+  "version": "1.0.0",
+  "author": "Frederick Lubbe",
+  "description": "App dock shown on floating workspaces",
+  "kinds": [
+    "service"
+  ],
+  "entryPoints": {
+    "service": "Dock.qml"
+  },
+  "omarchy": {
+    "clonedFrom": "omarchy.dock"
+  }
+}

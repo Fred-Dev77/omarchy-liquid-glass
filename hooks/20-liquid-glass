@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Keep Liquid Glass GTK switch accent color in sync when switching Omarchy themes.
+set -euo pipefail
+
+if [[ -x "$HOME/.config/omarchy/liquid-glass" ]] && "$HOME/.config/omarchy/liquid-glass" windows status; then
+  "$HOME/.config/omarchy/liquid-glass" sync
+fi

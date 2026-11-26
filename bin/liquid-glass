@@ -1,0 +1,453 @@
+#!/usr/bin/env bash
+# Manage independent user-owned Liquid Glass appearance modes for Omarchy
+# (Windows + shell popups/notifications/OSD/menus vs. Menu Bar).
+set -euo pipefail
+
+config_dir="$HOME/.config/omarchy"
+shell_file="$config_dir/shell.toml"
+gtk4_css="${XDG_CONFIG_HOME:-$HOME/.config}/gtk-4.0/gtk.css"
+gtk3_css="${XDG_CONFIG_HOME:-$HOME/.config}/gtk-3.0/gtk.css"
+prev_button_layout_file="$config_dir/liquid-glass-prev-button-layout"
+legacy_enabled_file="$config_dir/liquid-glass.enabled"
+windows_enabled_file="$config_dir/liquid-glass-windows.enabled"
+bar_enabled_file="$config_dir/liquid-glass-bar.enabled"
+begin_marker="# BEGIN OMARCHY LIQUID GLASS"
+end_marker="# END OMARCHY LIQUID GLASS"
+css_begin_marker="/* BEGIN OMARCHY LIQUID GLASS */"
+css_end_marker="/* END OMARCHY LIQUID GLASS */"
+
+windows_enabled() { [[ -f $windows_enabled_file ]]; }
+bar_enabled() { [[ -f $bar_enabled_file ]]; }
+
+strip_override() {
+  [[ -f $shell_file ]] || return 0
+  local tmp
+  tmp=$(mktemp "${shell_file}.XXXXXX")
+  awk -v begin="$begin_marker" -v end="$end_marker" '
+    $0 == begin { skipping = 1; next }
+    $0 == end { skipping = 0; next }
+    !skipping { lines[++n] = $0 }
+    END {
+      while (n > 0 && lines[n] ~ /^[[:space:]]*$/) n--
+      for (i = 1; i <= n; i++) print lines[i]
+    }
+  ' "$shell_file" >"$tmp"
+  mv "$tmp" "$shell_file"
+}
+
+sync_shell_override() {
+  mkdir -p "$config_dir"
+  rm -f "$legacy_enabled_file"
+  strip_override
+
+  if ! windows_enabled && ! bar_enabled; then
+    return 0
+  fi
+
+  {
+    [[ -s $shell_file ]] && printf '\n'
+    printf '%s\n' "$begin_marker"
+    printf '# User-level Liquid Glass shell tokens (layered over every Omarchy theme).\n'
+
+    if bar_enabled; then
+      cat <<'EOF'
+[bar]
+background-alpha = 0.05
+EOF
+    fi
+
+    if windows_enabled; then
+      if bar_enabled; then printf '\n'; fi
+      cat <<'EOF'
+[controls]
+normal-fill-alpha = 0.06
+normal-border-width = 1
+normal-border-alpha = 0.18
+hover-cursor-fill-alpha = 0.13
+hover-cursor-border-width = 1
+hover-cursor-border-alpha = 0.28
+focus-fill-alpha = 0.15
+focus-border-width = 1
+focus-border-alpha = 0.36
+selected-fill-alpha = 0.20
+selected-border-width = 1
+selected-border-alpha = 0.38
+pressed-fill-alpha = 0.26
+
+[popups]
+background-alpha = 0.24
+border = "foreground"
+border-width = 1
+border-alpha = 0.24
+
+[tooltip]
+background-alpha = 0.28
+border = "foreground"
+border-alpha = 0.24
+
+[notifications]
+background-alpha = 0.24
+border = "foreground"
+border-width = 1
+border-alpha = 0.26
+
+[launcher]
+background-alpha = 0.24
+border = "foreground"
+border-alpha = 0.26
+scrim-alpha = 0.05
+selected-background-alpha = 0.20
+selected-border = "foreground"
+selected-border-alpha = 0.34
+
+[menu]
+background-alpha = 0.24
+border = "foreground"
+border-alpha = 0.26
+scrim-alpha = 0.05
+selected-background-alpha = 0.20
+selected-border = "foreground"
+selected-border-alpha = 0.34
+
+[polkit]
+background-alpha = 0.24
+border = "foreground"
+border-alpha = 0.28
+scrim-alpha = 0.06
+
+[lock]
+background-alpha = 0.28
+border = "foreground"
+border-alpha = 0.28
+EOF
+    fi
+
+    printf '%s\n' "$end_marker"
+  } >>"$shell_file"
+}
+
+strip_css_override() {
+  local target="$1"
+  [[ -f $target ]] || return 0
+  local tmp
+  tmp=$(mktemp "${target}.XXXXXX")
+  awk -v begin="$css_begin_marker" -v end="$css_end_marker" '
+    $0 == begin { skipping = 1; next }
+    $0 == end { skipping = 0; next }
+    !skipping { lines[++n] = $0 }
+    END {
+      while (n > 0 && lines[n] ~ /^[[:space:]]*$/) n--
+      for (i = 1; i <= n; i++) print lines[i]
+    }
+  ' "$target" >"$tmp"
+  if [[ -s $tmp ]]; then
+    mv "$tmp" "$target"
+  else
+    rm -f "$tmp" "$target"
+  fi
+}
+
+theme_accent_color() {
+  local colors_file="$HOME/.local/state/omarchy/current/theme/colors.toml"
+  local accent=""
+  if [[ -f $colors_file ]]; then
+    accent=$(awk -F'=' '/^[[:space:]]*accent[[:space:]]*=/ {
+      val = $2
+      gsub(/["'\''[:space:]]/, "", val)
+      print val
+      exit
+    }' "$colors_file")
+  fi
+  if [[ $accent =~ ^#[0-9A-Fa-f]{6}$ ]]; then
+    printf '%s\n' "$accent"
+  else
+    printf '%s\n' "#34c759"
+  fi
+}
+
+write_gtk_css_override() {
+  local target="$1"
+  local accent
+  accent=$(theme_accent_color)
+  mkdir -p "${target%/*}"
+  strip_css_override "$target"
+  {
+    [[ -s $target ]] && printf '\n'
+    printf '%s\n' "$css_begin_marker"
+    cat <<EOF
+/* Apple Liquid Glass toggle switches (GTK3 / GTK4 / libadwaita) */
+switch {
+  min-width: 44px;
+  min-height: 24px;
+  border-radius: 9999px;
+  padding: 2px;
+  background-color: rgba(142, 142, 147, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.16), inset 0 -1px 1px rgba(0, 0, 0, 0.10);
+  transition: background-color 260ms ease-out, border-color 260ms ease-out;
+}
+
+switch:checked {
+  background-color: ${accent};
+  border-color: rgba(255, 255, 255, 0.34);
+  box-shadow: inset 0 1px 2px rgba(255, 255, 255, 0.28), inset 0 -1px 1px rgba(0, 0, 0, 0.12);
+}
+
+switch image {
+  color: transparent;
+}
+
+switch > slider {
+  min-width: 20px;
+  min-height: 20px;
+  margin: 0;
+  border-radius: 9999px;
+  background-color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.88);
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.26), inset 0 1px 1px rgba(255, 255, 255, 0.65);
+  transition: all 340ms cubic-bezier(0.30, 1.42, 0.38, 1);
+}
+
+switch:active > slider {
+  min-width: 26px;
+  background-color: rgba(255, 255, 255, 0.64);
+  border-color: rgba(255, 255, 255, 0.95);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22), inset 0 1px 2px rgba(255, 255, 255, 0.85);
+}
+
+/* macOS traffic-light window controls (GTK4 windowcontrols & GTK3 titlebutton)
+   Style the centered inner image node rather than the outer button so headerbar
+   vertical stretching never turns the circular dots into ovals. */
+windowcontrols {
+  border-spacing: 0;
+}
+
+windowcontrols > button,
+windowcontrols > button:hover,
+windowcontrols > button:active,
+windowcontrols > button:backdrop,
+headerbar button.titlebutton,
+headerbar button.titlebutton:hover,
+headerbar button.titlebutton:active,
+headerbar button.titlebutton:backdrop {
+  background: none;
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+  outline: none;
+  min-width: 18px;
+  min-height: 18px;
+  padding: 0 2px;
+  margin: 0;
+}
+
+windowcontrols > button > image,
+headerbar button.titlebutton > image {
+  min-width: 0;
+  min-height: 0;
+  -gtk-icon-size: 9px;
+  padding: 2px;
+  margin: 0;
+  border-radius: 100%;
+  border: 1px solid rgba(0, 0, 0, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.30);
+  color: transparent;
+  -gtk-icon-shadow: none;
+  opacity: 1;
+  transition: background-color 180ms ease-out, color 150ms ease-out;
+}
+
+windowcontrols > button.close > image,
+headerbar button.titlebutton.close > image {
+  background-color: #ff5f57;
+}
+
+windowcontrols > button.close:hover > image,
+headerbar button.titlebutton.close:hover > image {
+  background-color: #ff6e67;
+}
+
+windowcontrols:hover > button.close > image,
+headerbar button.titlebutton.close:hover > image {
+  color: #4d0000;
+}
+
+windowcontrols > button.minimize > image,
+headerbar button.titlebutton.minimize > image {
+  background-color: #febc2e;
+}
+
+windowcontrols > button.minimize:hover > image,
+headerbar button.titlebutton.minimize:hover > image {
+  background-color: #ffc74a;
+}
+
+windowcontrols:hover > button.minimize > image,
+headerbar button.titlebutton.minimize:hover > image {
+  color: #995700;
+}
+
+windowcontrols > button.maximize > image,
+headerbar button.titlebutton.maximize > image {
+  background-color: #28c840;
+}
+
+windowcontrols > button.maximize:hover > image,
+headerbar button.titlebutton.maximize:hover > image {
+  background-color: #34d64d;
+}
+
+windowcontrols:hover > button.maximize > image,
+headerbar button.titlebutton.maximize:hover > image {
+  color: #006500;
+}
+
+windowcontrols > button:backdrop > image,
+headerbar button.titlebutton:backdrop > image {
+  background-color: rgba(160, 160, 160, 0.32);
+  border-color: rgba(160, 160, 160, 0.22);
+  box-shadow: none;
+  color: transparent;
+}
+EOF
+    printf '%s\n' "$css_end_marker"
+  } >>"$target"
+}
+
+sync_gtk_override() {
+  if windows_enabled; then
+    write_gtk_css_override "$gtk4_css"
+    write_gtk_css_override "$gtk3_css"
+    if command -v gsettings >/dev/null 2>&1; then
+      if [[ ! -f $prev_button_layout_file ]]; then
+        gsettings get org.gnome.desktop.wm.preferences button-layout 2>/dev/null | tr -d "'" >"$prev_button_layout_file" || true
+      fi
+      gsettings set org.gnome.desktop.wm.preferences button-layout 'close,minimize,maximize:' >/dev/null 2>&1 || true
+    fi
+  else
+    strip_css_override "$gtk4_css"
+    strip_css_override "$gtk3_css"
+    if command -v gsettings >/dev/null 2>&1; then
+      local prev="appmenu:close"
+      if [[ -s $prev_button_layout_file ]]; then
+        prev=$(<"$prev_button_layout_file")
+      fi
+      gsettings set org.gnome.desktop.wm.preferences button-layout "$prev" >/dev/null 2>&1 || true
+      rm -f "$prev_button_layout_file"
+    fi
+  fi
+}
+
+sync_shell_plugins() {
+  local id state
+  if windows_enabled; then
+    state="true"
+  else
+    state="false"
+  fi
+  for id in liquidglass.osd liquidglass.notifications liquidglass.audio liquidglass.bluetooth liquidglass.network liquidglass.dock; do
+    [[ -d "$config_dir/plugins/$id" ]] || continue
+    omarchy-shell shell setPluginEnabled "$id" "$state" >/dev/null 2>&1 || true
+  done
+}
+
+reload_hypr() {
+  hyprctl reload >/dev/null 2>&1 || true
+}
+
+enable_windows() {
+  mkdir -p "$config_dir"
+  : >"$windows_enabled_file"
+  sync_shell_override
+  sync_gtk_override
+  sync_shell_plugins
+  if [[ $(omarchy hyprland window transparency 2>/dev/null || true) != "glassy" ]]; then
+    omarchy hyprland window transparency glassy >/dev/null 2>&1 || true
+  fi
+  reload_hypr
+}
+
+disable_windows() {
+  rm -f "$windows_enabled_file" "$legacy_enabled_file"
+  sync_shell_override
+  sync_gtk_override
+  sync_shell_plugins
+  reload_hypr
+}
+
+enable_bar() {
+  mkdir -p "$config_dir"
+  : >"$bar_enabled_file"
+  sync_shell_override
+  if [[ $(omarchy bar background 2>/dev/null || true) != "glassy" ]]; then
+    omarchy bar background glassy >/dev/null 2>&1 || true
+  fi
+  reload_hypr
+}
+
+disable_bar() {
+  rm -f "$bar_enabled_file" "$legacy_enabled_file"
+  sync_shell_override
+  reload_hypr
+}
+
+enable_all() {
+  mkdir -p "$config_dir"
+  : >"$windows_enabled_file"
+  : >"$bar_enabled_file"
+  sync_shell_override
+  sync_gtk_override
+  sync_shell_plugins
+  if [[ $(omarchy hyprland window transparency 2>/dev/null || true) != "glassy" ]]; then
+    omarchy hyprland window transparency glassy >/dev/null 2>&1 || true
+  fi
+  if [[ $(omarchy bar background 2>/dev/null || true) != "glassy" ]]; then
+    omarchy bar background glassy >/dev/null 2>&1 || true
+  fi
+  reload_hypr
+}
+
+disable_all() {
+  rm -f "$windows_enabled_file" "$bar_enabled_file" "$legacy_enabled_file"
+  sync_shell_override
+  sync_gtk_override
+  sync_shell_plugins
+  reload_hypr
+}
+
+case "${1:-enable}" in
+  windows)
+    case "${2:-enable}" in
+      enable) enable_windows ;;
+      disable) disable_windows ;;
+      toggle) windows_enabled && disable_windows || enable_windows ;;
+      status) windows_enabled ;;
+      *) echo "Usage: liquid-glass windows [enable|disable|toggle|status]" >&2; exit 2 ;;
+    esac
+    ;;
+  bar)
+    case "${2:-enable}" in
+      enable) enable_bar ;;
+      disable) disable_bar ;;
+      toggle) bar_enabled && disable_bar || enable_bar ;;
+      status) bar_enabled ;;
+      *) echo "Usage: liquid-glass bar [enable|disable|toggle|status]" >&2; exit 2 ;;
+    esac
+    ;;
+  enable) enable_all ;;
+  disable) disable_all ;;
+  toggle)
+    if windows_enabled || bar_enabled; then
+      disable_all
+    else
+      enable_all
+    fi
+    ;;
+  sync)
+    sync_shell_override
+    sync_gtk_override
+    ;;
+  status) windows_enabled || bar_enabled ;;
+  *) echo "Usage: liquid-glass [windows|bar] [enable|disable|toggle|status] | sync" >&2; exit 2 ;;
+esac

@@ -1,0 +1,305 @@
+diff --git i/src/Shaders.hpp w/src/Shaders.hpp
+index 9739177..4a10569 100644
+--- i/src/Shaders.hpp
++++ w/src/Shaders.hpp
+@@ -97,33 +97,45 @@ float getCornerSDF(vec2 uv) {
+ }
+ 
+ // ============================================================================
+-// REFRACTION DIRECTION
+-// Pixel-space direction toward window center — perfectly smooth everywhere,
+-// no SDF gradient needed. On straight edges the perpendicular pixel distance
+-// dominates, giving approximately edge-normal direction. At corners it
+-// naturally follows the diagonal.
++// LIQUID OPTICS HELPERS
+ // ============================================================================
+ 
+-vec2 refractionDir(vec2 uv) {
+-    vec2 toCenterPx = (vec2(0.5) - uv) * fullSize;
+-    float len = length(toCenterPx);
+-    return len > 0.1 ? toCenterPx / len : vec2(0.0);
++vec3 sampleLiquid(vec2 wuv, float bezelSlope) {
++    if (bezelSlope < 0.05) {
++        return sampleBlurred(wuv).rgb;
++    }
++    // Subtle optical micro-softening strictly along the curved bevel to keep
++    // refracted edges silky while the flat interior remains crystal-clear.
++    vec2 px = (bezelSlope * 1.35) / fullSize;
++    vec3 c  = sampleBlurred(wuv).rgb * 0.40;
++    c += sampleBlurred(wuv + vec2( px.x,  0.0)).rgb * 0.15;
++    c += sampleBlurred(wuv + vec2(-px.x,  0.0)).rgb * 0.15;
++    c += sampleBlurred(wuv + vec2( 0.0,  px.y)).rgb * 0.15;
++    c += sampleBlurred(wuv + vec2( 0.0, -px.y)).rgb * 0.15;
++    return c;
++}
++
++float maskOutside(vec2 baseMaskUV, vec2 pxOffset, vec2 pxToMaskUV) {
++    vec2 sUV = clamp(baseMaskUV + pxOffset * pxToMaskUV, 0.001, 0.999);
++    float a = texture(maskTex, sUV).a;
++    return 1.0 - smoothstep(maskAlphaThreshold * 0.75, maskAlphaThreshold * 1.15, a);
+ }
+ 
+ // ============================================================================
+-// MAIN — Thick-glass refraction model
++// MAIN — Apple Liquid Glass thick-meniscus refraction & directional rim optics
+ // ============================================================================
+ 
+ void main() {
+     vec2 uv = v_texcoord;
+ 
+     // Layers only: sample the temp FBO to get the rendered surface pixel.
+-    // Discard fully transparent fragments so glass only covers visible content.
+-    // For windows, hasMask is false and this block is skipped entirely.
++    // Fully transparent fragments are discarded; dim scrims or soft outer pixels
++    // below maskAlphaThreshold pass through cleanly un-glassed.
+     vec4 surfacePixel = vec4(0.0);
++    vec2 maskUV = vec2(0.0);
+     bool hasMask = (useMask == 1);
+     if (hasMask) {
+-        vec2 maskUV = uv * maskUVScale + maskUVOffset;
++        maskUV = uv * maskUVScale + maskUVOffset;
+         surfacePixel = texture(maskTex, clamp(maskUV, 0.001, 0.999));
+ 
+         if (maskMode == 1) {
+@@ -137,9 +149,15 @@ void main() {
+                     break;
+                 }
+             }
+-            if (!insideRegion) { fragColor = surfacePixel; return; } // premultiplied, output as-is
+-        } else if (surfacePixel.a < maskAlphaThreshold) {
+-            discard;
++            if (!insideRegion) { fragColor = surfacePixel; return; }
++        } else {
++            if (surfacePixel.a < 0.001) {
++                discard;
++            }
++            if (surfacePixel.a < maskAlphaThreshold) {
++                fragColor = surfacePixel;
++                return;
++            }
+         }
+     }
+ 
+@@ -153,30 +171,89 @@ void main() {
+     if (cornerAlpha < 0.001) discard;
+ 
+     float minDim = min(fullSize.x, fullSize.y);
+-    float bezelWidthPx = edgeThickness * minDim;
+ 
+     // ========================================
+-    // EDGE PROXIMITY + DIRECTION
+-    // edgeProximity: 1.0 at boundary, exponential decay inward
+-    // inwardDir: pixel-space direction toward center (smooth everywhere)
++    // SURFACE NORMAL, BEVEL SLOPE & RIM CONTOUR
++    // - Windows & region-masked layers: analytical SDF gradient (supports squircle roundingPower).
++    // - Alpha-masked layers (Quickshell bar/OSD/notifications/menus): multi-ring radial
++    //   silhouette probe so floating cards inside full-screen layers get true per-card lensing.
+     // ========================================
+-    float edgeProximity = exp(cornerSdf / bezelWidthPx);
+-    vec2 inwardDir = refractionDir(uv);
++    vec2 inwardDir = vec2(0.0);
++    float bezelSlope = 0.0;
++    float rimLine = 0.0;
++
++    if (hasMask && maskMode == 0) {
++        float bezelWidthPx = clamp(edgeThickness * 220.0, 6.0, 44.0);
++        vec2 pxToMaskUV = maskUVScale / fullSize;
++
++        float r0 = 2.0;
++        float r1 = max(3.5, bezelWidthPx * 0.24);
++        float r2 = max(6.0, bezelWidthPx * 0.56);
++        float r3 = max(9.0, bezelWidthPx);
++
++        float ring0Out = 0.0;
++        float ring1Out = 0.0;
++        float ring2Out = 0.0;
++        float ring3Out = 0.0;
++        vec2 outGrad = vec2(0.0);
++
++        for (int i = 0; i < 8; i++) {
++            float aEven = float(i) * 0.78539816;       // 0, 45, 90, ... deg
++            float aOdd  = aEven + 0.39269908;          // 22.5 deg stagger
++            vec2 dEven = vec2(cos(aEven), sin(aEven));
++            vec2 dOdd  = vec2(cos(aOdd),  sin(aOdd));
++
++            float o0 = maskOutside(maskUV, dEven * r0, pxToMaskUV);
++            float o1 = maskOutside(maskUV, dOdd  * r1, pxToMaskUV);
++            float o2 = maskOutside(maskUV, dEven * r2, pxToMaskUV);
++            float o3 = maskOutside(maskUV, dOdd  * r3, pxToMaskUV);
++
++            ring0Out += o0;
++            ring1Out += o1;
++            ring2Out += o2;
++            ring3Out += o3;
++
++            outGrad += dEven * (o0 * 1.4 + o2 * 0.65) + dOdd * (o1 * 1.0 + o3 * 0.35);
++        }
++
++        ring0Out *= 0.125;
++        ring1Out *= 0.125;
++        ring2Out *= 0.125;
++        ring3Out *= 0.125;
++
++        float outLen = length(outGrad);
++        inwardDir = outLen > 0.02 ? (-outGrad / outLen) : vec2(0.0);
++
++        float wideOut = ring1Out * 0.46 + ring2Out * 0.34 + ring3Out * 0.20;
++        float edgeNorm = clamp(wideOut * 2.05, 0.0, 1.0);
++        bezelSlope = pow(edgeNorm, 1.85);
++        rimLine = clamp(ring0Out * 2.15, 0.0, 1.0);
++    } else {
++        float bezelWidthPx = clamp(edgeThickness * minDim, 10.0, 56.0);
++        float distFromEdgePx = max(-cornerSdf, 0.0);
++
++        vec2 eps = vec2(1.0) / fullSize;
++        vec2 grad = vec2(
++            getCornerSDF(uv + vec2(eps.x, 0.0)) - getCornerSDF(uv - vec2(eps.x, 0.0)),
++            getCornerSDF(uv + vec2(0.0, eps.y)) - getCornerSDF(uv - vec2(0.0, eps.y))
++        );
++        float gradLen = length(grad);
++        inwardDir = gradLen > 1e-4 ? (-grad / gradLen) : vec2(0.0);
++
++        float t = clamp(distFromEdgePx / bezelWidthPx, 0.0, 1.0);
++        bezelSlope = pow(1.0 - t, 2.6);
++        rimLine = exp(-distFromEdgePx / 2.2);
++    }
+ 
+     // ========================================
+-    // EDGE REFRACTION
+-    // Offset sampling UV inward (toward center) at edges — like looking
+-    // through the curved thick edge of a glass slab. This compresses
+-    // and distorts what's already behind the window, without reaching
+-    // beyond the window boundary.
++    // CONVEX MENISCUS EDGE REFRACTION
+     // ========================================
+-    float refractionPx = refractionStrength * 50.0;
+-    float refractionMag = edgeProximity * refractionPx;
++    float refractionPx = refractionStrength * 34.0;
++    float refractionMag = bezelSlope * refractionPx;
+     vec2 baseOffset = inwardDir * refractionMag / fullSize;
+ 
+     // ========================================
+-    // CHROMATIC ABERRATION — per-channel refraction scale
+-    // Blue refracts more than red → natural spectral fringing at edges.
++    // CHROMATIC ABERRATION (optional; 0.0 = pure clear optical glass)
+     // ========================================
+     float chromaSpread = chromaticAberration * 0.35;
+     vec2 offsetR = baseOffset * (1.0 - chromaSpread);
+@@ -184,8 +261,7 @@ void main() {
+     vec2 offsetB = baseOffset * (1.0 + chromaSpread);
+ 
+     // ========================================
+-    // CENTER DOME LENS (subtle magnification in the flat interior)
+-    // Fades near edges so it doesn't interfere with edge refraction.
++    // CENTER DOME LENS (subtle interior curvature)
+     // ========================================
+     vec2 domeUV = vec2(0.0);
+     if (lensDistortion > 0.001) {
+@@ -194,51 +270,38 @@ void main() {
+             -4.0 * c.x * (1.0 - c.y * c.y),
+             -4.0 * c.y * (1.0 - c.x * c.x)
+         );
+-        float lensMaxPx = lensDistortion * minDim * 0.006;
+-        float lensFade = 1.0 - edgeProximity;
++        float lensMaxPx = lensDistortion * minDim * 0.005;
++        float lensFade = 1.0 - bezelSlope;
+         domeUV = dGrad * lensMaxPx * lensFade / fullSize;
+     }
+ 
+     // ========================================
+-    // BACKGROUND SAMPLING (frosted blur only)
+-    // Nearby color influence comes naturally from the Gaussian blur
+-    // kernel crossing the window boundary — no explicit raw sampling.
++    // BACKGROUND SAMPLING (crystal-clear interior, optically smoothed curved rim)
+     // ========================================
+     vec3 color;
+     vec2 uvR = uv + offsetR + domeUV;
+     vec2 uvG = uv + offsetG + domeUV;
+     vec2 uvB = uv + offsetB + domeUV;
+ 
+-    if (chromaticAberration > 0.001 && edgeProximity > 0.01) {
+-        color.r = sampleBlurred(uvR).r;
+-        color.g = sampleBlurred(uvG).g;
+-        color.b = sampleBlurred(uvB).b;
++    if (chromaticAberration > 0.001 && bezelSlope > 0.01) {
++        color.r = sampleLiquid(uvR, bezelSlope).r;
++        color.g = sampleLiquid(uvG, bezelSlope).g;
++        color.b = sampleLiquid(uvB, bezelSlope).b;
+     } else {
+-        color = sampleBlurred(uvG).rgb;
++        color = sampleLiquid(uvG, bezelSlope);
+     }
+ 
+     // ========================================
+-    // FROSTED TINT (per-theme tone mapping)
++    // ADAPTIVE TONE & VIBRANCY
+     // ========================================
+     float blurredLum = dot(color, vec3(0.2126, 0.7152, 0.0722));
+-
+-    // Frosted desaturation
+     color = mix(vec3(blurredLum), color, saturation);
+ 
+-    // Tight smoothstep range maps the blur-compressed luminance (~0.3-0.7)
+-    // to the full [0,1] adaptive range, creating visible per-region differentiation
+     float lumCurve = smoothstep(0.25, 0.55, blurredLum);
+-
+-    // Dim: multiplicative — effective at darkening bright areas
+     color *= brightness * (1.0 - adaptiveDim * lumCurve);
+-
+-    // Boost: additive lift — multiplicative can't brighten near-black content
+     color += vec3(adaptiveBoost * (1.0 - lumCurve) * 0.5);
+-
+-    // Contrast (pivot around midpoint)
+     color = mix(vec3(0.5), color, contrast);
+ 
+-    // Vibrancy (selective saturation boost scaled by existing saturation)
+     float currentLum = dot(color, vec3(0.2126, 0.7152, 0.0722));
+     float sat = max(color.r, max(color.g, color.b)) - min(color.r, min(color.g, color.b));
+     float darkFactor = 1.0 - vibrancyDarkness * (1.0 - blurredLum);
+@@ -250,28 +313,35 @@ void main() {
+     color = mix(color, tintColor, tintAlpha);
+ 
+     // ========================================
+-    // FRESNEL RIM GLOW (edge zone)
++    // CAUSTIC RIM COLOR PICKUP (refracted backdrop brilliance in curved bevel)
+     // ========================================
+     if (fresnelStrength > 0.001) {
+-        float fresnel = edgeProximity * edgeProximity * fresnelStrength * 0.15;
+-        color += vec3(1.0) * fresnel;
++        float bgLum = dot(color, vec3(0.2126, 0.7152, 0.0722));
++        vec3 causticTint = mix(vec3(0.96, 0.98, 1.0), clamp(color / max(bgLum, 0.18), 0.0, 1.6), 0.45);
++        float bevelGlow = bezelSlope * bezelSlope;
++        color += causticTint * (bevelGlow * fresnelStrength * 0.09 + rimLine * fresnelStrength * 0.14);
+     }
+ 
+     // ========================================
+-    // SPECULAR — subtle top highlight (edge zone)
++    // APPLE DIRECTIONAL "LIQUID RIM" SPECULAR CATCHLIGHT
++    // Upper-left key light + delicate lower-right internal bounce glint.
++    // Skipped cleanly when specularStrength == 0 (e.g. non-reflective menu bar).
+     // ========================================
+     if (specularStrength > 0.001) {
+-        float topBias = pow(max(1.0 - uv.y, 0.0), 2.0);
+-        float spec = topBias * edgeProximity * edgeProximity * specularStrength * 0.08;
+-        color += vec3(1.0, 0.99, 0.97) * spec;
++        vec2 outDir = -inwardDir;
++        float keyLight    = pow(max(dot(outDir, normalize(vec2(-0.42, -0.91))), 0.0), 2.2);
++        float bounceLight = pow(max(dot(outDir, normalize(vec2( 0.42,  0.91))), 0.0), 3.0) * 0.52;
++        float topLip      = clamp(inwardDir.y, 0.0, 1.0) * 0.22;
++        float spec        = rimLine * (keyLight + bounceLight + topLip) * specularStrength * 0.50;
++        color += vec3(1.0, 0.995, 0.99) * spec;
+     }
+ 
+     // ========================================
+-    // INNER SHADOW (bottom rim)
++    // DELICATE BOTTOM INNER DEPTH SHADOW
+     // ========================================
+-    {
+-        float bottomBias = pow(uv.y, 2.0);
+-        float shadow = bottomBias * edgeProximity * edgeProximity * 0.06;
++    if (specularStrength > 0.001 || fresnelStrength > 0.001) {
++        float bottomLip = clamp(-inwardDir.y, 0.0, 1.0);
++        float shadow = rimLine * bottomLip * 0.11;
+         color *= 1.0 - shadow;
+     }
+ 
